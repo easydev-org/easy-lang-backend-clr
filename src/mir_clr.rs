@@ -17,6 +17,9 @@ const ASSEMBLY: &str = "EasyProgram";
 /// Tag bit marking an object handle (index into the static `objtab` array); distinct from string
 /// table handles [0, 1024) and small integers.
 const HOST_OBJ_TAG: i64 = 0x4000_0000_0000_0000;
+/// Tag bit marking a string handle (index into `strtab`), so small integers and string handles
+/// are never confused by runtime shape dispatch (`LenDyn`/`KeyEq`/`PrintVal`/`__strjoin`).
+const STR_TAG: i64 = 0x2000_0000_0000_0000;
 
 /// Compile a MIR program to CIL `.il` text (UTF-8 bytes).
 pub fn compile_clr(p: &MProgram) -> Result<Vec<u8>, String> {
@@ -726,8 +729,8 @@ fn lower_inst(
             }
         }
         MInst::AddrOf { dst, global } => {
-            // string handle = global's slot index in strtab
-            code.push(CilOp::LdcI8(*global as i64));
+            // string handle = STR_TAG | global's slot index in strtab
+            code.push(CilOp::LdcI8((*global as i64) | STR_TAG));
             if w(*dst) == W::I32 { code.push(CilOp::ConvI4); }
             code.push(CilOp::Stloc(lname(*dst)));
         }
@@ -900,7 +903,7 @@ fn lower_inst(
                 code.push(CilOp::Ldsfld(String::from("string[] EasyProgram::strtab")));
                 code.push(CilOp::Ldloc(lname(args[0])));
                 if w(args[0]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::ConvI4);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::Xor); code.push(CilOp::ConvI4);
                 code.push(CilOp::LdelemRef);
                 code.push(CilOp::Call(String::from("void [mscorlib]System.Console::WriteLine(string)")));
                 if let Some(d) = dst {
@@ -915,7 +918,7 @@ fn lower_inst(
                 code.push(CilOp::Ldsfld(String::from("string[] EasyProgram::strtab")));
                 code.push(CilOp::Ldloc(lname(args[0])));
                 if w(args[0]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::ConvI4);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::Xor); code.push(CilOp::ConvI4);
                 code.push(CilOp::LdelemRef);
                 code.push(CilOp::Callvirt(String::from("int32 [mscorlib]System.Text.Encoding::GetByteCount(string)")));
                 code.push(CilOp::ConvI8);
@@ -928,7 +931,7 @@ fn lower_inst(
                 code.push(CilOp::Ldsfld(String::from("string[] EasyProgram::strtab")));
                 code.push(CilOp::Ldloc(lname(args[0])));
                 if w(args[0]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::ConvI4);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::Xor); code.push(CilOp::ConvI4);
                 code.push(CilOp::LdelemRef);
                 code.push(CilOp::Callvirt(String::from("int32 [mscorlib]System.String::get_Length()")));
                 code.push(CilOp::ConvI8);
@@ -957,13 +960,15 @@ fn lower_inst(
                 if let Some(d) = dst { store_handle(code, *d, lname, w); } else { code.push(CilOp::Pop); }
             }
             Callee::Runtime(Rt::LenDyn) => {
-                // value < 1024 -> string handle (strtab[v] UTF-8 byte length); otherwise an arena
-                // collection block whose first word is its length/count.
+                // (v & STR_TAG) == STR_TAG -> string handle (strtab[v ^ STR_TAG] UTF-8 byte
+                // length); otherwise an arena collection block whose first word is its length.
                 let ls = fresh(); let done = fresh();
                 code.push(CilOp::Ldloc(lname(args[0])));
                 if w(args[0]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::LdcI8(1024));
-                code.push(CilOp::Clt);
+                code.push(CilOp::LdcI8(STR_TAG));
+                code.push(CilOp::And);
+                code.push(CilOp::LdcI8(STR_TAG));
+                code.push(CilOp::Ceq);
                 code.push(CilOp::Brtrue(ls.clone()));
                 code.push(CilOp::Ldsfld(String::from("int64[] EasyProgram::arena8")));
                 code.push(CilOp::Ldloc(lname(args[0])));
@@ -977,7 +982,7 @@ fn lower_inst(
                 code.push(CilOp::Ldsfld(String::from("string[] EasyProgram::strtab")));
                 code.push(CilOp::Ldloc(lname(args[0])));
                 if w(args[0]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::ConvI4); code.push(CilOp::LdelemRef);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::Xor); code.push(CilOp::ConvI4); code.push(CilOp::LdelemRef);
                 code.push(CilOp::Callvirt(String::from("int32 [mscorlib]System.Text.Encoding::GetByteCount(string)")));
                 code.push(CilOp::ConvI8);
                 code.push(CilOp::Stloc(String::from("TMPH")));
@@ -989,15 +994,17 @@ fn lower_inst(
                 } else { code.push(CilOp::Pop); }
             }
             Callee::Runtime(Rt::KeyEq) => {
-                // both string handles (< 1024) -> string equality; otherwise numeric equality.
+                // both string handles (STR_TAG set) -> string equality; else numeric equality.
                 let num = fresh(); let done = fresh();
                 code.push(CilOp::Ldloc(lname(args[0])));
                 if w(args[0]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::LdcI8(1024)); code.push(CilOp::Clt);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::And);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::Ceq);
                 code.push(CilOp::Brfalse(num.clone()));
                 code.push(CilOp::Ldloc(lname(args[1])));
                 if w(args[1]) == W::I32 { code.push(CilOp::ConvI8); }
-                code.push(CilOp::LdcI8(1024)); code.push(CilOp::Clt);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::And);
+                code.push(CilOp::LdcI8(STR_TAG)); code.push(CilOp::Ceq);
                 code.push(CilOp::Brfalse(num.clone()));
                 push_handle(code, args[0], lname, w);
                 push_handle(code, args[1], lname, w);
@@ -1358,10 +1365,10 @@ fn clr_ext_helpers() -> Vec<ClrMethod> {
             params: alloc::vec![String::from("int64")], ret: String::from("int64"),
             max_stack: 4, locals: Vec::new(), code, entry: false });
     }
-    // __box_str(int64) -> int64 : strtab[h] -> object handle
+    // __box_str(int64) -> int64 : strtab[h ^ STR_TAG] -> object handle
     {
         let code = alloc::vec![
-            Ldsfld(String::from("string[] EasyProgram::strtab")), Ldarg(0), ConvI4, LdelemRef,
+            Ldsfld(String::from("string[] EasyProgram::strtab")), Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
             Call(String::from("int64 EasyProgram::__obj_new(object)")), Ret,
         ];
         v.push(ClrMethod { name: String::from("__box_str"), is_static: true,
@@ -1500,12 +1507,12 @@ fn str_helper_cat() -> ClrMethod {
         Ldsfld(String::from("string[] EasyProgram::strtab")),
         Ldloc(String::from("h")), ConvI4,
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(1), ConvI4, LdelemRef,
+        Ldarg(1), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Call(String::from("string [mscorlib]System.String::Concat(string, string)")),
         StelemRef,
-        Ldloc(String::from("h")), Ret,
+        Ldloc(String::from("h")), LdcI8(STR_TAG), Or, Ret,
     ];
     ClrMethod {
         name: String::from("__strcat"), is_static: true,
@@ -1526,12 +1533,12 @@ fn str_helper_slice() -> ClrMethod {
         Ldsfld(String::from("string[] EasyProgram::strtab")),
         Ldloc(String::from("h")), ConvI4,
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Ldarg(1), ConvI4,
         Ldarg(2), ConvI4,
         Callvirt(String::from("string [mscorlib]System.String::Substring(int32, int32)")),
         StelemRef,
-        Ldloc(String::from("h")), Ret,
+        Ldloc(String::from("h")), LdcI8(STR_TAG), Or, Ret,
     ];
     ClrMethod {
         name: String::from("__strslice"), is_static: true,
@@ -1545,9 +1552,9 @@ fn str_helper_eq() -> ClrMethod {
     use CilOp::*;
     let code = alloc::vec![
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(1), ConvI4, LdelemRef,
+        Ldarg(1), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Call(String::from("bool [mscorlib]System.String::op_Equality(string, string)")),
         Brtrue(String::from("eq")),
         LdcI8(0), Ret,
@@ -1574,7 +1581,7 @@ fn str_helper_int2str() -> ClrMethod {
         Ldarg(0),
         Call(String::from("string [mscorlib]System.Convert::ToString(int64)")),
         StelemRef,
-        Ldloc(String::from("h")), Ret,
+        Ldloc(String::from("h")), LdcI8(STR_TAG), Or, Ret,
     ];
     ClrMethod {
         name: String::from("__int2str"), is_static: true,
@@ -1588,7 +1595,7 @@ fn str_helper_hoststr() -> ClrMethod {
     use CilOp::*;
     let code = alloc::vec![
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Ret,
     ];
     ClrMethod {
@@ -1610,7 +1617,7 @@ fn str_helper_hoststr_new() -> ClrMethod {
         Ldloc(String::from("h")), ConvI4,
         Ldarg(0),
         StelemRef,
-        Ldloc(String::from("h")), Ret,
+        Ldloc(String::from("h")), LdcI8(STR_TAG), Or, Ret,
     ];
     ClrMethod {
         name: String::from("__hoststr_new"), is_static: true,
@@ -1782,7 +1789,7 @@ fn str_helper_strjoin() -> ClrMethod {
         Brtrue(String::from("sj_nosep")),
         Ldloc(String::from("sb")),
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Callvirt(String::from("class [mscorlib]System.Text.StringBuilder [mscorlib]System.Text.StringBuilder::Append(string)")),
         Pop,
         Label(String::from("sj_nosep")),
@@ -1795,7 +1802,7 @@ fn str_helper_strjoin() -> ClrMethod {
         Brtrue(String::from("sj_num")),
         Ldloc(String::from("sb")),
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldloc(String::from("v")), ConvI4, LdelemRef,
+        Ldloc(String::from("v")), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Callvirt(String::from("class [mscorlib]System.Text.StringBuilder [mscorlib]System.Text.StringBuilder::Append(string)")),
         Pop,
         Br(String::from("sj_next")),
@@ -1828,16 +1835,19 @@ fn str_helper_strjoin() -> ClrMethod {
 }
 fn str_helper_isstr() -> ClrMethod {
     use CilOp::*;
-    // __isstr(int64 h) -> int64: 1 iff h is a valid strtab slot (0 <= h < len && strtab[h] != null).
+    // __isstr(int64 h) -> int64: 1 iff h is a tagged string handle ((h & STR_TAG) == STR_TAG,
+    // (h ^ STR_TAG) < strtabN, strtab[h ^ STR_TAG] != null).
     let code = alloc::vec![
-        Ldarg(0), LdcI8(0), Clt,
-        Brtrue(String::from("is_no")),
-        Ldarg(0), LdcI8(1024), Clt,
+        Ldarg(0), LdcI8(STR_TAG), And, LdcI8(STR_TAG), Ceq,
+        Brfalse(String::from("is_no")),
+        Ldarg(0), LdcI8(STR_TAG), Xor,
+        Ldsfld(String::from("int64 EasyProgram::strtabN")),
+        Clt,
         Brtrue(String::from("is_chk")),
         Br(String::from("is_no")),
         Label(String::from("is_chk")),
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Brfalse(String::from("is_no")),
         LdcI8(1), Ret,
         Label(String::from("is_no")),
@@ -1887,7 +1897,7 @@ fn str_helper_str2int() -> ClrMethod {
     use CilOp::*;
     let code = alloc::vec![
         Ldsfld(String::from("string[] EasyProgram::strtab")),
-        Ldarg(0), ConvI4, LdelemRef,
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
         Call(String::from("int64 [mscorlib]System.Int64::Parse(string)")),
         Ret,
     ];
@@ -1921,15 +1931,14 @@ fn push_clr_ref(code: &mut Vec<CilOp>, r: VReg, lname: &dyn Fn(VReg) -> String, 
     code.push(Ldloc(String::from("EXTV"))); code.push(LdcI8(HOST_OBJ_TAG)); code.push(And);
     code.push(LdcI8(HOST_OBJ_TAG)); code.push(Ceq);
     code.push(Brtrue(l_obj.clone()));
-    // non-negative and < 1024 -> string handle
-    code.push(Ldloc(String::from("EXTV"))); code.push(LdcI8(0)); code.push(Clt);
-    code.push(Brtrue(l_notstr.clone()));
-    code.push(Ldloc(String::from("EXTV"))); code.push(LdcI8(1024)); code.push(Clt);
+    // (v & STR_TAG) == STR_TAG -> string handle
+    code.push(Ldloc(String::from("EXTV"))); code.push(LdcI8(STR_TAG)); code.push(And);
+    code.push(LdcI8(STR_TAG)); code.push(Ceq);
     code.push(Brtrue(l_str.clone()));
     code.push(Br(l_notstr.clone()));
     code.push(Label(l_str));
     code.push(Ldsfld(String::from("string[] EasyProgram::strtab")));
-    code.push(Ldloc(String::from("EXTV"))); code.push(ConvI4); code.push(LdelemRef);
+    code.push(Ldloc(String::from("EXTV"))); code.push(LdcI8(STR_TAG)); code.push(Xor); code.push(ConvI4); code.push(LdelemRef);
     code.push(Br(l_end.clone()));
     code.push(Label(l_notstr));
     code.push(Ldloc(String::from("EXTV")));
@@ -1969,7 +1978,7 @@ fn push_clr_arg(code: &mut Vec<CilOp>, r: VReg, want: &str, lname: &dyn Fn(VReg)
             code.push(Ldsfld(String::from("string[] EasyProgram::strtab")));
             code.push(Ldloc(lname(r)));
             if w(r) == W::I32 { code.push(ConvI8); }
-            code.push(ConvI4); code.push(LdelemRef);
+            code.push(LdcI8(STR_TAG)); code.push(Xor); code.push(ConvI4); code.push(LdelemRef);
         }
         "!0" | "!1" => {
             push_clr_ref(code, r, lname, w, fresh);
