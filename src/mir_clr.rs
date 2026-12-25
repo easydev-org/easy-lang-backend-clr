@@ -198,7 +198,7 @@ fn lower_program(p: &MProgram) -> Result<ClrAssembly, String> {
     let uses_ext = p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
         i, MInst::Call { callee: Callee::Foreign(n), .. } if n.starts_with("ext/clr/")))));
     let uses_str = uses_ext || !p.globals.is_empty() || p.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
-        i, MInst::Call { callee: Callee::Runtime(Rt::StrConcat | Rt::StrLenBytes | Rt::StrCharCount | Rt::StrSlice | Rt::StrEq | Rt::StrToInt | Rt::IntToStr | Rt::StrJoin | Rt::PrintStr | Rt::LenDyn | Rt::KeyEq | Rt::KeyCmp), .. }))));
+        i, MInst::Call { callee: Callee::Runtime(Rt::StrConcat | Rt::StrLenBytes | Rt::StrCharCount | Rt::StrSlice | Rt::StrEq | Rt::StrToInt | Rt::IntToStr | Rt::StrJoin | Rt::PrintStr | Rt::LenDyn | Rt::KeyEq | Rt::KeyCmp | Rt::StrUpper | Rt::StrContains | Rt::StrStartsWith | Rt::StrEndsWith | Rt::StrSplit), .. }))));
     let mut static_fields: Vec<(String, String)> = Vec::new();
     let mut cc: Vec<CilOp> = Vec::new();
     if uses_mem {
@@ -215,6 +215,19 @@ fn lower_program(p: &MProgram) -> Result<ClrAssembly, String> {
         cc.push(CilOp::Stsfld(String::from("int64 EasyProgram::arenaTop")));
     }
     if uses_str {
+        // The string/list helpers (e.g. __str_split, __hostlist*) use the arena: ensure the
+        // arena fields are initialized even when the program itself has no Load/Store/Alloc.
+        if !uses_mem {
+            static_fields.push((String::from("arena"), String::from("int32[]")));
+            static_fields.push((String::from("arena8"), String::from("int64[]")));
+            static_fields.push((String::from("arenaTop"), String::from("int64")));
+            cc.push(CilOp::LdcI8(8 * 1024 * 1024)); cc.push(CilOp::ConvI4); cc.push(CilOp::NewarrI4);
+            cc.push(CilOp::Stsfld(String::from("int32[] EasyProgram::arena")));
+            cc.push(CilOp::LdcI8(2 * 1024 * 1024)); cc.push(CilOp::ConvI4); cc.push(CilOp::NewarrI8);
+            cc.push(CilOp::Stsfld(String::from("int64[] EasyProgram::arena8")));
+            cc.push(CilOp::LdcI8(1024));
+            cc.push(CilOp::Stsfld(String::from("int64 EasyProgram::arenaTop")));
+        }
         // string handle = int64 index into a static string[] table (strtab).
         static_fields.push((String::from("strtab"), String::from("string[]")));
         static_fields.push((String::from("strtabN"), String::from("int64")));
@@ -282,6 +295,11 @@ fn lower_program(p: &MProgram) -> Result<ClrAssembly, String> {
         methods.push(str_helper_grow());
         methods.push(str_helper_hoststr());
         methods.push(str_helper_hoststr_new());
+        methods.push(str_helper_upper());
+        methods.push(str_helper_bool2());
+        methods.push(str_helper_starts());
+        methods.push(str_helper_ends());
+        methods.push(str_helper_split());
         methods.push(list_helper_hostlist());
         methods.push(list_helper_hostlist_new());
     }
@@ -1071,6 +1089,24 @@ fn lower_inst(
                 code.push(CilOp::Call(String::from("int64 EasyProgram::__str2int(int64)")));
                 if let Some(d) = dst { store_handle(code, *d, lname, w); } else { code.push(CilOp::Pop); }
             }
+            Callee::Runtime(Rt::StrUpper) => {
+                push_handle(code, args[0], lname, w);
+                code.push(CilOp::Call(String::from("int64 EasyProgram::__str_upper(int64)")));
+                if let Some(d) = dst { store_handle(code, *d, lname, w); } else { code.push(CilOp::Pop); }
+            }
+            Callee::Runtime(r) if matches!(r, Rt::StrContains | Rt::StrStartsWith | Rt::StrEndsWith) => {
+                push_handle(code, args[0], lname, w);
+                push_handle(code, args[1], lname, w);
+                let helper = match r { Rt::StrContains => "__str_contains", Rt::StrStartsWith => "__str_starts", _ => "__str_ends" };
+                code.push(CilOp::Call(alloc::format!("int64 EasyProgram::{}(int64, int64)", helper)));
+                if let Some(d) = dst { store_handle(code, *d, lname, w); } else { code.push(CilOp::Pop); }
+            }
+            Callee::Runtime(Rt::StrSplit) => {
+                push_handle(code, args[0], lname, w);
+                push_handle(code, args[1], lname, w);
+                code.push(CilOp::Call(String::from("int64 EasyProgram::__str_split(int64, int64)")));
+                if let Some(d) = dst { store_handle(code, *d, lname, w); } else { code.push(CilOp::Pop); }
+            }
             Callee::Runtime(Rt::SpawnArgs) => {
                 // task = new EasyProgram(); t_fidx = args[0]; t_args = new int64[6]{args[2..8]};
                 // thread = new Thread(new ThreadStart(task.Run)); start; tasks.Add(task); dst = handle
@@ -1829,6 +1865,140 @@ fn str_helper_strjoin() -> ClrMethod {
             (String::from("sb"), String::from("class [mscorlib]System.Text.StringBuilder")),
             (String::from("n"), String::from("int32")), (String::from("i"), String::from("int32")),
             (String::from("data"), String::from("int64")), (String::from("v"), String::from("int64")),
+        ],
+        code, entry: false,
+    }
+}
+fn str_helper_upper() -> ClrMethod {
+    use CilOp::*;
+    // __str_upper(int64 h) -> int64 : uppercased copy as a new tagged string handle.
+    let code = alloc::vec![
+        Ldsfld(String::from("string[] EasyProgram::strtab")),
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
+        Callvirt(String::from("string [mscorlib]System.String::ToUpperInvariant()")),
+        Call(String::from("int64 EasyProgram::__hoststr_new(string)")),
+        Ret,
+    ];
+    ClrMethod {
+        name: String::from("__str_upper"), is_static: true,
+        params: alloc::vec![String::from("int64")],
+        ret: String::from("int64"), max_stack: 6,
+        locals: Vec::new(), code, entry: false,
+    }
+}
+fn str_helper_bool2() -> ClrMethod {
+    use CilOp::*;
+    // __str_contains(int64 hay, int64 needle) -> int64 (0/1)
+    let code = alloc::vec![
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, Stloc(String::from("hi")),
+        Ldarg(1), LdcI8(STR_TAG), Xor, ConvI4, Stloc(String::from("ni")),
+        Ldsfld(String::from("string[] EasyProgram::strtab")), Ldloc(String::from("hi")), LdelemRef,
+        Ldsfld(String::from("string[] EasyProgram::strtab")), Ldloc(String::from("ni")), LdelemRef,
+        Callvirt(String::from("bool [mscorlib]System.String::Contains(string)")),
+        ConvI8, Ret,
+    ];
+    ClrMethod {
+        name: String::from("__str_contains"), is_static: true,
+        params: alloc::vec![String::from("int64"), String::from("int64")],
+        ret: String::from("int64"), max_stack: 6,
+        locals: alloc::vec![(String::from("hi"), String::from("int32")), (String::from("ni"), String::from("int32"))],
+        code, entry: false,
+    }
+}
+fn str_helper_starts() -> ClrMethod {
+    use CilOp::*;
+    let code = alloc::vec![
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, Stloc(String::from("hi")),
+        Ldarg(1), LdcI8(STR_TAG), Xor, ConvI4, Stloc(String::from("ni")),
+        Ldsfld(String::from("string[] EasyProgram::strtab")), Ldloc(String::from("hi")), LdelemRef,
+        Ldsfld(String::from("string[] EasyProgram::strtab")), Ldloc(String::from("ni")), LdelemRef,
+        Callvirt(String::from("bool [mscorlib]System.String::StartsWith(string)")),
+        ConvI8, Ret,
+    ];
+    ClrMethod {
+        name: String::from("__str_starts"), is_static: true,
+        params: alloc::vec![String::from("int64"), String::from("int64")],
+        ret: String::from("int64"), max_stack: 6,
+        locals: alloc::vec![(String::from("hi"), String::from("int32")), (String::from("ni"), String::from("int32"))],
+        code, entry: false,
+    }
+}
+fn str_helper_ends() -> ClrMethod {
+    use CilOp::*;
+    let code = alloc::vec![
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, Stloc(String::from("hi")),
+        Ldarg(1), LdcI8(STR_TAG), Xor, ConvI4, Stloc(String::from("ni")),
+        Ldsfld(String::from("string[] EasyProgram::strtab")), Ldloc(String::from("hi")), LdelemRef,
+        Ldsfld(String::from("string[] EasyProgram::strtab")), Ldloc(String::from("ni")), LdelemRef,
+        Callvirt(String::from("bool [mscorlib]System.String::EndsWith(string)")),
+        ConvI8, Ret,
+    ];
+    ClrMethod {
+        name: String::from("__str_ends"), is_static: true,
+        params: alloc::vec![String::from("int64"), String::from("int64")],
+        ret: String::from("int64"), max_stack: 6,
+        locals: alloc::vec![(String::from("hi"), String::from("int32")), (String::from("ni"), String::from("int32"))],
+        code, entry: false,
+    }
+}
+fn str_helper_split() -> ClrMethod {
+    use CilOp::*;
+    // __str_split(int64 s, int64 sep) -> int64 : internal list block of tagged string handles
+    // built with System.String.Split (1-element separator array).
+    let mut code = alloc::vec![
+        LdcI4(1), NewarrString, Stloc(String::from("sepa")),
+        Ldloc(String::from("sepa")), LdcI4(0),
+        Ldsfld(String::from("string[] EasyProgram::strtab")),
+        Ldarg(1), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
+        StelemRef,
+        Ldsfld(String::from("string[] EasyProgram::strtab")),
+        Ldarg(0), LdcI8(STR_TAG), Xor, ConvI4, LdelemRef,
+        Ldloc(String::from("sepa")),
+        LdcI4(0),
+        Callvirt(String::from("string[] [mscorlib]System.String::Split(string[], valuetype [mscorlib]System.StringSplitOptions)")),
+        Stloc(String::from("parts")),
+        Ldloc(String::from("parts")), Ldlen, ConvI4, Stloc(String::from("nn")),
+        // list block: topp = (arenaTop + 7) & -8 ; arenaTop = topp + 24 + nn*8
+        Ldsfld(String::from("int64 EasyProgram::arenaTop")), LdcI8(7), Add, LdcI8(-8), And, Stloc(String::from("topp")),
+        Ldloc(String::from("topp")), LdcI8(24), Add, Stloc(String::from("dptr")),
+        Ldloc(String::from("dptr")), Ldloc(String::from("nn")), ConvI8, LdcI8(8), Mul, Add,
+        Stsfld(String::from("int64 EasyProgram::arenaTop")),
+        Ldsfld(String::from("int64[] EasyProgram::arena8")),
+        Ldloc(String::from("topp")), LdcI4(3), Shr, ConvI4,
+        Ldloc(String::from("nn")), ConvI8, StelemI8,
+        Ldsfld(String::from("int64[] EasyProgram::arena8")),
+        Ldloc(String::from("topp")), LdcI8(8), Add, LdcI4(3), Shr, ConvI4,
+        Ldloc(String::from("nn")), ConvI8, StelemI8,
+        Ldsfld(String::from("int64[] EasyProgram::arena8")),
+        Ldloc(String::from("topp")), LdcI8(16), Add, LdcI4(3), Shr, ConvI4,
+        Ldloc(String::from("dptr")), StelemI8,
+        LdcI4(0), Stloc(String::from("ix")),
+        Label(String::from("sp_lp")),
+        Ldloc(String::from("ix")), Ldloc(String::from("nn")), BneUn(String::from("sp_body")),
+        Br(String::from("sp_done")),
+        Label(String::from("sp_body")),
+        Ldsfld(String::from("int64[] EasyProgram::arena8")),
+        Ldloc(String::from("dptr")), LdcI4(3), Shr, ConvI4, Ldloc(String::from("ix")), Add,
+        Ldloc(String::from("parts")), Ldloc(String::from("ix")), LdelemRef,
+        Call(String::from("int64 EasyProgram::__hoststr_new(string)")),
+        StelemI8,
+        Ldloc(String::from("ix")), LdcI4(1), Add, Stloc(String::from("ix")),
+        Br(String::from("sp_lp")),
+        Label(String::from("sp_done")),
+    ];
+    code.push(Ldloc(String::from("topp")));
+    code.push(Ret);
+    ClrMethod {
+        name: String::from("__str_split"), is_static: true,
+        params: alloc::vec![String::from("int64"), String::from("int64")],
+        ret: String::from("int64"), max_stack: 12,
+        locals: alloc::vec![
+            (String::from("sepa"), String::from("string[]")),
+            (String::from("parts"), String::from("string[]")),
+            (String::from("nn"), String::from("int32")),
+            (String::from("topp"), String::from("int64")),
+            (String::from("dptr"), String::from("int64")),
+            (String::from("ix"), String::from("int32")),
         ],
         code, entry: false,
     }
